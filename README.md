@@ -6,7 +6,7 @@
 *Department of Bioinformatics and Genomics*  
 *University of North Carolina at Charlotte, Charlotte, NC, USA*
 
-[![bioRxiv](https://img.shields.io/badge/bioRxiv-Read_Preprint-B31B1B?style=for-the-badge)](https://www.biorxiv.org/content/10.64898/2026.12.03.771284v1) [![Zenodo](https://img.shields.io/badge/Zenodo-Data-1682D4?style=for-the-badge&logo=zenodo&logoColor=white)](https://doi.org/10.5281/zenodo.23630793)
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-Read_Preprint-B31B1B?style=for-the-badge)](https://www.biorxiv.org/content/10.64898/2026.12.03.771284v1) [![Zenodo](https://img.shields.io/badge/Zenodo-Data-1682D4?style=for-the-badge&logo=zenodo&logoColor=white)](https://doi.org/10.5281/zenodo.23630793) [![Figures & Methods](https://img.shields.io/badge/Quarto-Figures_%26_Methods-2E7D32?style=for-the-badge&logo=quarto&logoColor=white)](https://jbolanos93.github.io/sars-cov-2-source-sink-dynamics-urban-socioeconomics/figures.html)
 
 ---
 
