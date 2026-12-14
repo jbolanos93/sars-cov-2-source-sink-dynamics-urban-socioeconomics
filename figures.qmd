@@ -1,0 +1,967 @@
+---
+title: "Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape"
+subtitle: "Every manuscript figure, from the files in `data/`"
+author: "<bold>Juan Bolanos<bold>"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    embed-resources: true
+    code-tools: true
+    include-in-header:
+      text: '<script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>'
+engine: knitr
+execute:
+  warning: false
+  message: false
+---
+
+Figure 2A is drawn in R with `ggtree`; every other panel is Python. Nothing is written to
+disk — each panel is drawn into the page.
+
+The data files read below are archived at
+[10.5281/zenodo.23630793](https://doi.org/10.5281/zenodo.23630793); download them into `data/`.
+
+```{r}
+#| label: setup
+#| include: false
+library(reticulate)
+use_python(Sys.which("python3"), required = TRUE)   # the python3 on your PATH
+```
+
+## Shared setup
+
+```{python}
+import gzip
+import json
+import re
+from collections import Counter
+from itertools import combinations
+from pathlib import Path
+
+import geopandas as gpd
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import seaborn as sns
+import shapely
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from scipy import stats
+from scipy.optimize import minimize_scalar
+from shapely.geometry import shape
+from shapely.ops import unary_union
+
+DATA = Path("data")
+
+# The BEAST analysis called the I-77 corridor "Boarder-W-A-U"; the files keep that name
+AREAS = ["Arc", "Boarder-W-A-U", "Campus", "LYNX", "Upper", "Wedge"]
+
+
+def label(area):
+    """The name drawn on a figure."""
+    return "I-77" if area == "Boarder-W-A-U" else area
+
+
+# One stable color per area, keyed by the drawn name
+COLORS = dict(zip([label(a) for a in AREAS], plt.get_cmap("tab10").colors))
+
+
+def p_text(p):
+    return "p < 0.001" if p < 0.001 else f"p = {p:.3f}"
+
+
+def show(fig):
+    """Print a Plotly figure as HTML so Quarto puts it in the page."""
+    html = fig.to_html(full_html=False, include_plotlyjs=False, default_width="100%")
+    print("\n```{=html}\n" + html + "\n```\n")   # a raw block, so Pandoc leaves it alone
+```
+
+# Figure 1
+
+Socioeconomic and SARS-CoV-2 incidence patterns across the county. Panels A–D are maps of the
+three study regions; E and F are ZIP-level scatters with a spatially correlated trend.
+
+**Files needed**, from the Zenodo archive, placed in `data/`:
+
+- `Figure_1_Arc_Wedge_Upper_Dissolved.geojson` — boundaries of the three study regions (Panels 1A–1C)
+- `Figure_1_zip_grouped.geojson` — ZIP code areas with ACS population, race and income attributes (Panels 1A–1C, 1F)
+- `Figure_1_ZIPCODE_Cases_And_Deaths.csv` — cases and deaths by ZIP code; UTF-16, tab-separated (Panel 1D)
+- `Figure_1_incidence_vs_sampling_by_zip.csv` — genomes sequenced against case rates (Panels 1E–1F)
+
+```{python}
+regions = {f["properties"]["region"]: shape(f["geometry"])
+           for f in json.load(open(DATA / "Figure_1_Arc_Wedge_Upper_Dissolved.geojson"))["features"]}
+
+zips = json.load(open(DATA / "Figure_1_zip_grouped.geojson"))
+for feature in zips["features"]:            # Plotly joins choropleth values on the feature id
+    feature["id"] = str(feature["properties"]["group_name"])
+
+REGION_ORDER = ["Arc", "Upper", "Wedge"]
+REGION_FILL = {"Arc": "rgba(220,100,60,0.35)",
+               "Upper": "rgba(60,130,220,0.35)",
+               "Wedge": "rgba(60,190,100,0.35)"}
+
+print(f"{len(regions)} regions and {len(zips['features'])} ZIP polygons")
+```
+
+The map panels all use the same framing: centred on the three regions, zoomed to fit a
+1100 × 700 canvas, on a plain white background.
+
+```{python}
+min_lon, min_lat, max_lon, max_lat = unary_union(list(regions.values())).bounds
+
+
+def mercator_y(lat):
+    """Web-Mercator y in [0, 1], which is the axis the zoom level is defined on."""
+    return np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)) / (2 * np.pi) + 0.5
+
+
+CENTER = dict(lat=(min_lat + max_lat) / 2, lon=(min_lon + max_lon) / 2)
+ZOOM = min(np.log2(1100 / (512 * (max_lon - min_lon) / 360)),
+           np.log2(700 / (512 * (mercator_y(max_lat) - mercator_y(min_lat))))) + np.log2(0.94)
+
+
+def ring_coords(geom):
+    """Flatten a polygon into lat/lon vectors for Plotly, broken by None between rings."""
+    lats, lons = [], []
+    for poly in (geom.geoms if geom.geom_type == "MultiPolygon" else [geom]):
+        for ring in [poly.exterior, *poly.interiors]:
+            lon, lat = zip(*ring.coords)
+            lats += [*lat, None]
+            lons += [*lon, None]
+    return lats, lons
+
+
+def region_traces(fill):
+    """The three study regions: filled with their colors, or outlines only."""
+    traces = []
+    for name in REGION_ORDER:
+        lats, lons = ring_coords(regions[name])
+        traces.append(go.Scattermapbox(
+            lat=lats, lon=lons, mode="lines", name=name, hoverinfo="skip",
+            fill="toself" if fill else None,
+            fillcolor=REGION_FILL[name] if fill else None,
+            line=dict(color="#111111", width=3), showlegend=fill))
+    return traces
+
+
+def draw_map(fig, legend=True):
+    """Frame a map panel and put it in the page."""
+    fig.update_layout(
+        mapbox=dict(style="white-bg", center=CENTER, zoom=ZOOM),
+        height=700, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="white",
+        showlegend=legend,
+        legend=dict(x=0.01, y=0.99, bgcolor="rgba(255,255,255,0.92)",
+                    bordercolor="#ccc", borderwidth=1))
+    show(fig)
+```
+
+## Panel 1A — the three regions
+
+```{python}
+#| output: asis
+draw_map(go.Figure(region_traces(fill=True)))
+```
+
+## Panel 1B — race and ethnicity, one dot per 100 people
+
+```{python}
+#| output: asis
+RACE = [("White", "White", "#4477CC"),
+        ("African American", "African_American", "#EE3333"),
+        ("Hispanic", "Hispanic", "#228833"),
+        ("Asian", "Asian", "#CCAA00"),
+        ("Amer. Indian / Alaska Native", "AmerIn_AlaskaNative", "#7733CC")]
+
+rng = np.random.default_rng(2026)   # fixes the dot placement
+
+
+def dots_in(geom, n):
+    """n random points inside a polygon, by throwing darts at its bounding box."""
+    west, south, east, north = geom.bounds
+    lats, lons = np.empty(0), np.empty(0)
+    while len(lats) < n:
+        x = rng.uniform(west, east, 4 * n + 100)
+        y = rng.uniform(south, north, 4 * n + 100)
+        inside = shapely.contains_xy(geom, x, y)
+        lats, lons = np.append(lats, y[inside]), np.append(lons, x[inside])
+    return lats[:n], lons[:n]
+
+
+traces = region_traces(fill=False)
+for name, field, color in RACE:
+    lats, lons = [], []
+    for feature in zips["features"]:
+        n_dots = round((feature["properties"].get(field) or 0) / 100)
+        if n_dots:
+            dot_lats, dot_lons = dots_in(shape(feature["geometry"]), n_dots)
+            lats += list(dot_lats)
+            lons += list(dot_lons)
+    traces.append(go.Scattermapbox(lat=lats, lon=lons, mode="markers", name=name,
+                                   hoverinfo="skip",
+                                   marker=dict(color=color, size=6, opacity=0.65)))
+
+draw_map(go.Figure(traces))
+```
+
+## Panel 1C — median household income
+
+```{python}
+def choropleth(field, title, colorscale, exclude=()):
+    """Shade the ZIP polygons by one Census or incidence field."""
+    ids = [f["id"] for f in zips["features"]]
+    values = [None if f["id"] in exclude else f["properties"].get(field)
+              for f in zips["features"]]
+    return go.Choroplethmapbox(
+        geojson=zips, locations=ids, z=values, colorscale=colorscale, text=ids,
+        hovertemplate="ZIP %{text}<br>%{z}<extra></extra>",
+        marker=dict(line=dict(color="white", width=0.5)),
+        colorbar=dict(title=title, thickness=14, len=0.5, x=0.01))
+```
+
+```{python}
+#| output: asis
+draw_map(go.Figure([choropleth("Median_Household_Income", "Income (USD)", "Blues"),
+                    *region_traces(fill=False)]), legend=False)
+```
+
+## Panel 1D — COVID-19 cases per 100,000 residents
+
+The state archive is UTF-16 and tab separated. The campus ZIP (28223) is left unfilled: it holds a
+residence-hall population whose case rate is not comparable with the others.
+
+```{python}
+#| output: asis
+cases = pd.read_csv(DATA / "Figure_1_ZIPCODE_Cases_And_Deaths.csv", sep="\t", encoding="utf-16",
+                    thousands=",", dtype={"ZIP Code": str}).set_index("ZIP Code")
+
+for feature in zips["features"]:
+    feature["properties"]["cases_per_100k"] = cases["Cases Per 100,000 Residents"].get(feature["id"])
+
+draw_map(go.Figure([choropleth("cases_per_100k", "Cases per 100,000", "YlOrRd",
+                               exclude={"28223"}),
+                    *region_traces(fill=False)]), legend=False)
+```
+
+## Panels 1E and 1F — incidence against sampling effort and income
+
+Neighbouring ZIP codes resemble one another, so an ordinary least-squares fit would report
+p-values that are too small. Both panels fit the line under an exponentially decaying spatial
+correlation, `exp(-distance / phi)`, with the range `phi` estimated from the data, and report
+Moran's I of the residuals as the check that the correlation has been accounted for.
+
+```{python}
+def knn_weights(xy, k=5):
+    """Row-standardised weights linking each ZIP to its k nearest neighbours."""
+    d = np.linalg.norm(xy[:, None] - xy[None], axis=-1)
+    np.fill_diagonal(d, np.inf)
+    W = np.zeros_like(d)
+    for i, row in enumerate(d):
+        W[i, np.argsort(row)[:k]] = 1
+    return W / W.sum(axis=1, keepdims=True)
+
+
+def morans_i(values, W, perms=9999):
+    """Moran's I with a two-sided permutation p-value."""
+    z = values - values.mean()
+    scale = len(z) / W.sum() / (z @ z)
+    observed = scale * (z @ (W @ z))
+    rng = np.random.default_rng(0)
+    null = np.array([scale * (p @ (W @ p)) for p in
+                     (rng.permutation(z) for _ in range(perms))])
+    return observed, (np.sum(abs(null) >= abs(observed)) + 1) / (perms + 1)
+
+
+def gls_line(x, y, xy):
+    """Straight-line fit with exponential spatial covariance.
+
+    Returns the intercept, the slope, the slope's p-value and the fitted range in km.
+    """
+    d = np.linalg.norm(xy[:, None] - xy[None], axis=-1)
+    X = np.c_[np.ones(len(x)), x]
+
+    def whiten(phi):
+        L = np.linalg.cholesky(np.exp(-d / phi))
+        inverse = np.linalg.inv(L)
+        return inverse @ X, inverse @ y, L
+
+    def neg_loglik(log_phi):
+        Xw, yw, L = whiten(np.exp(log_phi))
+        resid = yw - Xw @ np.linalg.lstsq(Xw, yw, rcond=None)[0]
+        s2 = resid @ resid / len(y)
+        return 0.5 * (len(y) * np.log(2 * np.pi * s2) + 2 * np.log(np.diag(L)).sum() + len(y))
+
+    far = d.max()
+    phi = np.exp(minimize_scalar(neg_loglik, method="bounded",
+                                 bounds=(np.log(far / 200), np.log(far * 3))).x)
+
+    Xw, yw, _ = whiten(phi)
+    beta = np.linalg.lstsq(Xw, yw, rcond=None)[0]
+    resid = yw - Xw @ beta
+    s2 = resid @ resid / (len(y) - 2)
+    se = np.sqrt(np.diag(s2 * np.linalg.inv(Xw.T @ Xw)))
+    p = 2 * stats.t.sf(abs(beta / se), len(y) - 2)
+    return beta[0], beta[1], p[1], phi / 1000
+
+
+FILL = {"Arc": "#eec5b4", "Wedge": "#abd7bc", "Upper": "#a7c0dc"}
+EDGE = {"Arc": "#a85f39", "Wedge": "#2f7d55", "Upper": "#3a6595"}
+MARKER = {"Arc": "o", "Wedge": "s", "Upper": "^"}
+
+
+def scatter_with_trend(d, xcol, ycol, xy):
+    """One ZIP per marker, colored by region, with the spatial GLS trend line."""
+    x, y = d[xcol].values.astype(float), d[ycol].values.astype(float)
+    intercept, slope, p, phi_km = gls_line(x, y, xy)
+    moran, moran_p = morans_i(y - np.polyval(np.polyfit(x, y, 1), x), knn_weights(xy))
+    rho, _ = stats.spearmanr(x, y)
+
+    fig, ax = plt.subplots(figsize=(6.4, 5.4))
+    for region in ["Arc", "Wedge", "Upper"]:
+        part = d[d["region"] == region]
+        ax.scatter(part[xcol], part[ycol], s=96, marker=MARKER[region], label=region,
+                   facecolor=FILL[region], edgecolor=EDGE[region], linewidth=1.5, zorder=3)
+
+    edges = np.array([x.min(), x.max()])
+    ax.plot(edges, intercept + slope * edges, "--", color="#52514e", linewidth=1.4, zorder=2)
+
+    ax.set_ylabel("Cases per 100,000 residents")
+    ax.grid(color="#e3e2df", linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.legend(frameon=False, loc="lower right")
+    return ax, dict(slope=slope, p=p, phi_km=phi_km, rho=rho, moran=moran, moran_p=moran_p)
+```
+
+```{python}
+#| fig-cap: "Panel 1E — incidence against genomic sampling effort"
+sampling = pd.read_csv(DATA / "Figure_1_incidence_vs_sampling_by_zip.csv", dtype={"zip": str})
+sampling = sampling[sampling["zip"] != "28223"]          # campus ZIP excluded
+
+ax, fit = scatter_with_trend(sampling, "seq_per100k", "per100k",
+                             sampling[["cx", "cy"]].values)
+ax.set_xlabel("Sequences per 100,000 residents")
+ax.set_title(f"GLS slope {fit['slope']:+,.0f} per seq/100k ({p_text(fit['p'])})  ·  "
+             f"Spearman rho = {fit['rho']:.2f}  ·  n = {len(sampling)} ZIPs\n"
+             f"spatial range {fit['phi_km']:.1f} km  ·  "
+             f"residual Moran's I = {fit['moran']:+.2f} ({p_text(fit['moran_p'])})",
+             loc="left", fontsize=9)
+plt.show()
+```
+
+Panel 1F reads income from the ZIP polygons and the case rate from the state archive, so the
+ZIPs are projected to a metre-based CRS and labelled by their sampling region.
+
+```{python}
+#| fig-cap: "Panel 1F — incidence against median household income"
+REGION_ZIPS = {   # the Arc row pools the Arc, LYNX and I-77 sampling groups
+    "Arc":   [28262, 28208, 28215, 28214, 28269, 28278, 28205, 28211, 28273, 28027, 28207,
+              28217, 28206, 28213, 28216],
+    "Upper": [28078, 28031, 28036],
+    "Wedge": [28227, 28202, 28204, 28212, 28209, 28277, 28105, 28203, 28210, 28104,
+              28270, 28226, 28134, 28107],
+}
+zip_region = {str(z): region for region, zip_codes in REGION_ZIPS.items() for z in zip_codes}
+
+income = gpd.read_file(DATA / "Figure_1_zip_grouped.geojson").to_crs("EPSG:3857")
+income["zip"] = income["group_name"].astype(str)
+income["region"] = income["zip"].map(zip_region)
+income["per100k"] = income["zip"].map(cases["Cases Per 100,000 Residents"])
+income = income.dropna(subset=["region", "per100k", "Median_Household_Income"])
+
+ax, fit = scatter_with_trend(income, "Median_Household_Income", "per100k",
+                             np.c_[income.centroid.x, income.centroid.y])
+ax.set_xlabel("Median household income (USD)")
+ax.xaxis.set_major_formatter(lambda v, _: f"${v / 1000:,.0f}k")
+ax.set_title(f"GLS slope {fit['slope'] * 1e4:+,.0f} per $10k ({p_text(fit['p'])})  ·  "
+             f"Spearman rho = {fit['rho']:.2f}  ·  n = {len(income)} ZIPs\n"
+             f"spatial range {fit['phi_km']:.1f} km  ·  "
+             f"residual Moran's I = {fit['moran']:+.2f} ({p_text(fit['moran_p'])})",
+             loc="left", fontsize=9)
+plt.show()
+```
+
+# Figure 2
+
+Phylogeographic structure of transmission across the county: the dated tree, the transition
+network on the map, and the Bayes factor support behind it.
+
+**Files needed**, from the Zenodo archive, placed in `data/`:
+
+- `Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.MCC.tre` — maximum clade credibility tree (Panel 2A)
+- `Figure_2_metadata.csv` — collection date per genome (Panel 2A)
+- `Figure_2_BEAST_Transition_counts.txt` — posterior transition counts (Panel 2B, reused by Figure S1)
+- `Figure_2_lat_long.csv` — ZIP to area assignment and node positions (Panel 2B)
+- `Figure_2_zip_grouped.shp`, with `.shx`, `.dbf`, `.prj` and `.cpg` beside it — ZIP polygons (Panel 2B)
+- `Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.log` — BEAST MCMC log (Panel 2C, reused by Panel 3B)
+
+## Panel 2A — MCC tree colored by location
+
+Drawn in R. The tips collected during 2022 are kept and the summary tree is pruned to them; the
+remaining tips keep the dates and ancestral states estimated from the full analysis. The published
+title reads *May 2021–May 2022*, while the window kept here is the 2022 calendar year, as in
+`Figure2A.R`.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 12
+suppressPackageStartupMessages(library(treedataverse))
+
+tree <- read.beast("data/Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.MCC.tre")
+
+meta <- read.csv("data/Figure_2_metadata.csv")
+meta$date <- as.Date(meta$date)
+meta$gisaid_epi_isl <- trimws(meta$gisaid_epi_isl)
+meta <- meta[!is.na(meta$date) & meta$date >= "2022-01-01" & meta$date <= "2022-12-31", ]
+
+keep <- intersect(tree@phylo$tip.label, meta$gisaid_epi_isl)
+pruned <- tidytree::keep.tip(tree, keep)
+most_recent <- max(meta$date[meta$gisaid_epi_isl %in% keep])
+
+cat(sprintf("%d of %d tips kept, most recent %s\n",
+            length(keep), length(tree@phylo$tip.label), most_recent))
+
+location_colors <- c("Arc" = "#0072B2", "Campus" = "#E69F00", "Wedge" = "#009E73",
+                     "LYNX" = "#CC79A7", "Boarder-W-A-U" = "#D55E00", "Upper" = "#56B4E9",
+                     "Arc+Wedge" = "#666666")
+
+ggtree(pruned, aes(color = location), mrsd = as.character(most_recent)) +
+  theme_tree2() +
+  scale_color_manual("Location", values = location_colors, na.value = "grey80",
+                     labels = function(x) ifelse(x == "Boarder-W-A-U", "I-77", x)) +
+  scale_x_continuous(breaks = c(2020, 2021, 2022), minor_breaks = NULL) +
+  coord_cartesian(xlim = c(2020, 2023), expand = FALSE) +
+  labs(title = "Tips sampled May 2021-May 2022", x = "Year")
+```
+
+## Panel 2B — transition network on the county map
+
+Node size is the posterior mean number of transitions that stayed inside an area; arrow width is
+the mean number that crossed between two areas. Each arrow is pushed 800 m sideways so that
+A → B and B → A do not overlap.
+
+```{python}
+def transition_table(path):
+    """Read the `From=>To  mean  low  high` table, stopping at the histogram below it."""
+    rows = []
+    for line in Path(path).read_text().splitlines():
+        fields = line.strip().split("\t")
+        if fields[0] in ("Histogram", "Lineages through time",
+                         "Introduction Count through time"):
+            break
+        if len(fields) >= 4 and "=>" in fields[0]:
+            origin, destination = fields[0].split("=>")
+            rows.append((label(origin), label(destination),
+                         float(fields[1]), float(fields[2]), float(fields[3])))
+    return pd.DataFrame(rows, columns=["from", "to", "mean", "low", "high"])
+
+
+def count_matrix(table, areas):
+    """The posterior means as a square frame: rows are origins, columns destinations."""
+    return (table.pivot(index="from", columns="to", values="mean")
+                 .reindex(index=areas, columns=areas).fillna(0.0))
+
+
+DRAWN = [label(a) for a in AREAS]
+
+counts = transition_table(DATA / "Figure_2_BEAST_Transition_counts.txt")
+M = count_matrix(counts, DRAWN)
+print(f"{len(counts)} transitions among {len(DRAWN)} areas: {', '.join(DRAWN)}")
+```
+
+```{python}
+latlong = pd.read_csv(DATA / "Figure_2_lat_long.csv")
+
+# One representative point per area, projected to UTM 17N so the offsets are in metres
+points = latlong.drop_duplicates("Group")
+points = gpd.GeoDataFrame(points, crs="EPSG:4326",
+                          geometry=gpd.points_from_xy(points["Long"], points["Lat"]))
+xy = {label(row["Group"]): (row.geometry.x, row.geometry.y)
+      for _, row in points.to_crs("EPSG:32617").iterrows()}
+
+# ZIP polygons dissolved into the six areas, as a neutral grey basemap
+shapes = gpd.read_file(DATA / "Figure_2_zip_grouped.shp").to_crs("EPSG:32617")
+shapes["area"] = shapes["group_name"].astype(str).map(
+    dict(zip(latlong["Zip"].astype(str), latlong["Group"])))
+territories = shapes.dropna(subset=["area"]).dissolve("area")
+
+flows = M.values[~np.eye(len(DRAWN), dtype=bool)]
+flows = flows[flows > 0]
+self_counts = np.diag(M.values)
+
+fig, ax = plt.subplots(figsize=(11, 11))
+territories.plot(ax=ax, color="0.92", edgecolor="0.70", linewidth=0.6, zorder=1)
+
+for origin in DRAWN:
+    for destination in DRAWN:
+        count = M.loc[origin, destination]
+        if origin == destination or count <= 0:
+            continue
+        width = np.interp(count, [flows.min(), flows.max()], [0.8, 7.0])
+        (x1, y1), (x2, y2) = xy[origin], xy[destination]
+        step = 800 / np.hypot(x2 - x1, y2 - y1)         # sideways offset, in metres
+        dx, dy = -(y2 - y1) * step, (x2 - x1) * step
+        ax.annotate("", xy=(x2 + dx, y2 + dy), xytext=(x1 + dx, y1 + dy), zorder=2,
+                    arrowprops=dict(arrowstyle=f"-|>, head_width={width * 0.18:.2f}, "
+                                               f"head_length={width * 0.22:.2f}",
+                                    color=COLORS[origin], alpha=0.65, lw=width,
+                                    shrinkA=12, shrinkB=12))
+
+for area, count in zip(DRAWN, self_counts):
+    x, y = xy[area]
+    ax.scatter(x, y, s=np.interp(count, [self_counts.min(), self_counts.max()], [300, 2200]),
+               color=COLORS[area], edgecolors="white", linewidths=2, zorder=4)
+    ax.annotate(area, (x, y), xytext=(9, 9), textcoords="offset points", zorder=5,
+                fontsize=11, fontweight="bold", color=COLORS[area])
+
+group_legend = ax.legend(handles=[Patch(color=COLORS[a], label=a) for a in DRAWN],
+                         title="Group", loc="lower left", framealpha=0.9, edgecolor="0.8")
+ax.add_artist(group_legend)
+
+scale = [Line2D([], [], marker="o", linestyle="none", color="0.4", label=f"Self  {count:,.0f}",
+                markersize=np.sqrt(np.interp(count, [self_counts.min(), self_counts.max()],
+                                             [300, 2200]) / np.pi) * 0.55)
+         for count in np.percentile(self_counts, [25, 75, 100])]
+scale += [Line2D([], [], color="0.4", label=f"Flow  {count:,.1f}",
+                 linewidth=np.interp(count, [flows.min(), flows.max()], [0.8, 7.0]))
+          for count in np.percentile(flows, [25, 75, 100])]
+ax.legend(handles=scale, title="Scale", loc="lower right", framealpha=0.9, edgecolor="0.8")
+
+ax.set_title("LYNX transmission network\n(mean transition counts)",
+             fontsize=14, fontweight="bold")
+ax.set_axis_off()
+plt.show()
+```
+
+## Panel 2C — Bayes factor support
+
+The BEAST log is 186 MB, so the pairwise rate and indicator columns are read once here and reused
+by Panel 3B. A Bayes factor is the posterior odds that a rate is switched on divided by the prior
+odds, which under the default BSSVS prior are `q = 2 / K`.
+
+```{python}
+header = pd.read_csv(DATA / "Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.log", sep="\t", comment="#", nrows=0)
+pair_columns = [c for c in header.columns
+                if c.startswith(("location.rates.", "location.indicators."))]
+
+log = pd.read_csv(DATA / "Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.log", sep="\t", comment="#", usecols=pair_columns)
+log = log.iloc[int(0.10 * len(log)):]          # drop the first 10% as burn-in
+
+rate_columns = [c for c in log.columns if c.startswith("location.rates.")]
+print(f"{len(log):,} samples after burn-in, {len(rate_columns)} pairwise rates")
+
+
+def pair_of(column):
+    """`location.rates.Arc.Campus` -> ('Arc', 'Campus')."""
+    origin, destination = column.split(".")[-2:]
+    return label(origin), label(destination)
+```
+
+```{python}
+#| fig-cap: "Panel 2C — BSSVS Bayes factors"
+prior_q = 2 / len(DRAWN)
+bayes = pd.DataFrame(np.nan, index=DRAWN, columns=DRAWN)
+
+for column in rate_columns:
+    origin, destination = pair_of(column)
+    # the posterior probability is capped at (n - 1) / n, or an always-on rate gives infinity
+    p = min(log[column.replace("rates", "indicators")].mean(), 1 - 1 / len(log))
+    bayes.loc[origin, destination] = (p / (1 - p)) / (prior_q / (1 - prior_q))
+    bayes.loc[destination, origin] = bayes.loc[origin, destination]   # symmetric model
+
+blues = plt.get_cmap("Blues").copy()
+blues.set_bad("lightgrey")                     # the diagonal has no pairwise rate
+
+fig, ax = plt.subplots(figsize=(6.5, 5.5))
+image = ax.imshow(np.log10(bayes.values.astype(float)), cmap=blues)
+
+ax.set_xticks(range(len(DRAWN)), DRAWN, rotation=90)
+ax.set_yticks(range(len(DRAWN)), DRAWN)
+ax.yaxis.tick_right()
+ax.set_xticks(np.arange(len(DRAWN) + 1) - 0.5, minor=True)
+ax.set_yticks(np.arange(len(DRAWN) + 1) - 0.5, minor=True)
+ax.grid(which="minor", color="white", linewidth=1.0)
+ax.tick_params(which="both", length=0)
+for spine in ax.spines.values():
+    spine.set_visible(False)
+
+bar = fig.colorbar(image, ax=ax, location="left", shrink=0.85)
+bar.set_label("log10(Bayes factor)")
+ax.set_title(f"BSSVS support  (n = {len(log):,} samples, prior q = {prior_q:.3f})", fontsize=9)
+plt.show()
+```
+
+# Figure 3
+
+The same posterior, read two ways: where the transitions went, and how fast they were.
+
+**Files needed**, from the Zenodo archive, placed in `data/`:
+
+- `Figure_3_BEAST_Transition_counts.txt` — posterior transition counts (Panel 3A)
+- `Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.log` — BEAST MCMC log, read in Panel 2C and reused here, so Figure 2 must run first (Panel 3B)
+
+## Panel 3A — chord diagram of transition counts
+
+Each area's arc is its share of all transitions in and out; the outgoing half of the arc is drawn
+first, then the incoming half, so every ribbon leaves one arc and arrives in another. Transitions
+that stayed inside one area are not drawn.
+
+```{python}
+chord = count_matrix(transition_table(DATA / "Figure_3_BEAST_Transition_counts.txt"), DRAWN).values
+np.fill_diagonal(chord, 0.0)
+
+CHORD_COLORS = dict(zip(DRAWN, plt.get_cmap("tab20").colors))   # Figure 3 uses the tab20 ramp
+
+GAP, RADIUS, BAND = 0.025, 1.0, 0.13
+
+
+def arc_xy(start, end, r, n=120):
+    """n points along the circle of radius r, between two angles."""
+    angle = np.linspace(start, end, n)
+    return r * np.cos(angle), r * np.sin(angle)
+
+
+def chord_xy(start, end, r, n=120):
+    """A cubic Bezier between two angles, with both control points at the centre."""
+    t = np.linspace(0, 1, n)
+    weight = np.c_[(1 - t) ** 3, t ** 3]
+    return (weight @ [r * np.cos(start), r * np.cos(end)],
+            weight @ [r * np.sin(start), r * np.sin(end)])
+
+
+def ribbon(ax, out_slice, in_slice, r, color):
+    """Fill the band between an outgoing slice and an incoming slice."""
+    s1, e1 = out_slice
+    s2, e2 = in_slice
+    pieces = [arc_xy(s1, e1, r), chord_xy(e1, s2, r), arc_xy(s2, e2, r), chord_xy(e2, s1, r)]
+    ax.fill(np.concatenate([x for x, _ in pieces]), np.concatenate([y for _, y in pieces]),
+            color=color, alpha=0.55, linewidth=0.4, edgecolor="white", zorder=2)
+
+
+# Arc length is each area's share of the circle left over once the gaps are taken out
+leaving, arriving = chord.sum(axis=1), chord.sum(axis=0)
+share = (leaving + arriving) / (leaving + arriving).sum()
+span = share * (2 * np.pi - len(DRAWN) * GAP)
+start = np.concatenate([[0.0], np.cumsum(span + GAP)[:-1]])
+out_span = span * leaving / (leaving + arriving)
+
+fig, ax = plt.subplots(figsize=(9, 9))
+
+out_pointer, in_pointer = start.copy(), start + out_span
+for i, origin in enumerate(DRAWN):
+    for j, destination in enumerate(DRAWN):
+        if chord[i, j] <= 0:
+            continue
+        out_width = chord[i, j] / leaving[i] * out_span[i]
+        in_width = chord[i, j] / arriving[j] * (span[j] - out_span[j])
+        out_slice = (out_pointer[i], out_pointer[i] + out_width)
+        in_slice = (in_pointer[j], in_pointer[j] + in_width)
+        out_pointer[i], in_pointer[j] = out_slice[1], in_slice[1]
+        ribbon(ax, out_slice, in_slice, RADIUS - 0.02, CHORD_COLORS[origin])
+
+for i, area in enumerate(DRAWN):
+    angle = np.linspace(start[i], start[i] + span[i], 200)
+    ax.fill(np.concatenate([(RADIUS + BAND) * np.cos(angle), RADIUS * np.cos(angle[::-1])]),
+            np.concatenate([(RADIUS + BAND) * np.sin(angle), RADIUS * np.sin(angle[::-1])]),
+            color=CHORD_COLORS[area], linewidth=0, zorder=4)
+
+    middle = start[i] + span[i] / 2
+    rotation = (np.degrees(middle) + 90) % 360
+    ax.text((RADIUS + BAND / 2) * np.cos(middle), (RADIUS + BAND / 2) * np.sin(middle), area,
+            rotation=rotation - 180 if 90 < rotation <= 270 else rotation,
+            ha="center", va="center", color="white", fontweight="bold", fontsize=9.5, zorder=6)
+
+ax.set_aspect("equal")
+ax.set_axis_off()
+plt.show()
+```
+
+## Panel 3B — posterior transition rates
+
+The rate that matters is the rate times its indicator: a rate the model switched off contributes
+zero. Each row is drawn up to its own 75% quantile (the black dot), because the long right tails
+would otherwise squeeze every violin against the axis.
+
+```{python}
+rates = {}
+for column in rate_columns:
+    origin, destination = pair_of(column)
+    rates[f"{origin} → {destination}"] = (
+        log[column].values * log[column.replace("rates", "indicators")].values)
+rates = pd.DataFrame(rates)
+
+order = rates.mean().sort_values(ascending=False).index    # largest first, zeros last
+caps = rates.quantile(0.75)
+
+drawn = rates.melt(var_name="pair", value_name="rate")
+drawn = drawn[drawn["rate"] <= drawn["pair"].map(caps)]
+
+palette = [plt.get_cmap("tab20", len(order))(i) for i in range(len(order))]
+
+fig, ax = plt.subplots(figsize=(10, 0.75 * len(order)))
+sns.violinplot(drawn, x="rate", y="pair", order=order, hue="pair", hue_order=order,
+               palette=palette, inner=None, cut=0, linewidth=0.8, alpha=0.5,
+               legend=False, ax=ax)
+sns.boxplot(drawn, x="rate", y="pair", order=order, hue="pair", hue_order=order,
+            palette=palette, width=0.2, flierprops=dict(marker=""),
+            boxprops=dict(alpha=0.35), medianprops=dict(color="black", linewidth=1.5),
+            legend=False, ax=ax)
+
+ax.scatter(caps[order], range(len(order)), color="black", s=14, zorder=5)
+ax.axvline(0, color="0.6", linestyle="--", linewidth=1.0, zorder=0)
+ax.set_xlabel("Estimated rate")
+ax.set_ylabel("")
+plt.show()
+```
+
+# Figure 4
+
+Regional variation in lineage export propensity, counted from the posterior itself. The BEAST
+tree file is read one tree at a time and every branch is tallied by the location state at each
+end: a branch that ends in the area it started in stayed inside it (W), one that ends elsewhere
+crossed its boundary (E).
+
+**Files needed**, from the Zenodo archive, placed in `data/`:
+
+- `Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.trees.gz` — the post-burn-in posterior, 22,970 trees, 1.7 GB; parsing takes about 3.5 minutes (Panels 4A–4B)
+
+A BEAST `.trees` file is NEXUS: one line per posterior sample, each holding a Newick string with
+every node annotated. The parser below walks that string with a stack — one list of child states
+per open clade — and needs no phylogenetics package.
+
+```{python}
+# One token: a paren, or a node (a label or a close-paren) with its annotations and branch length
+TOKEN = re.compile(
+    r"(?P<open>\()"
+    r"|(?P<close>\))(?P<cannot>\[[^\]]*\])?(?::(?:\[[^\]]*\])?[-+0-9.eE]+)?"
+    r"|(?P<label>[^(),:;\[\]\s]+)(?P<lannot>\[[^\]]*\])?(?::(?:\[[^\]]*\])?[-+0-9.eE]+)?")
+
+# The quote is what tells location="Arc" apart from the branch's location.rate=
+LOCATION = re.compile(r'location="([^"]*)"')
+
+
+def area_of(annotation):
+    """The area BEAST inferred for one node."""
+    return label(LOCATION.search(annotation).group(1))
+
+
+def branch_counts(newick):
+    """Count one tree's branches by (parent area, child area)."""
+    counts, stack = Counter(), []
+    for token in TOKEN.finditer(newick, newick.index("(")):
+        if token["open"]:
+            stack.append([])                       # a clade opens; collect its children
+        elif token["close"]:
+            area = area_of(token["cannot"])        # the clade closes: this is the parent
+            for child in stack.pop():
+                counts[area, child] += 1
+            if stack:
+                stack[-1].append(area)
+        elif token["lannot"]:
+            stack[-1].append(area_of(token["lannot"]))   # a tip
+    return counts
+```
+
+```{python}
+rows = []
+with gzip.open(DATA / "Socioeconomic structure organizes source–sink dynamics of SARS-CoV-2 transmission across an urban landscape.trees.gz", "rt") as trees:
+    tree_index = 0
+    for line in trees:
+        if not line.lstrip().startswith("tree "):
+            continue
+        exported_here, within_here = Counter(), Counter()
+        for (parent, child), n in branch_counts(line).items():
+            if parent == child:
+                within_here[parent] += n
+            else:
+                exported_here[parent] += n
+        for area in set(within_here) | set(exported_here):
+            rows.append((tree_index, area, exported_here[area], within_here[area]))
+        tree_index += 1
+
+branches = pd.DataFrame(rows, columns=["tree", "area", "exported", "within"])
+exported = branches.pivot(index="tree", columns="area", values="exported").fillna(0)
+within = branches.pivot(index="tree", columns="area", values="within").fillna(0)
+propensity = exported / (exported + within)
+
+# This order orients every contrast below: the area listed first is area A
+ORIENTATION = [a for a in ["Arc", "Wedge", "Upper", "I-77", "LYNX", "Campus"]
+               if a in propensity.columns]
+print(f"{len(propensity):,} posterior trees x {len(ORIENTATION)} areas, "
+      f"{branches['exported'].sum() + branches['within'].sum():,} branches")
+```
+
+```{python}
+def violin_box(ax, draws, labels):
+    """Horizontal violins with a quartile box and a median line, one row per label."""
+    violins = ax.violinplot(draws, vert=False, widths=0.80, showextrema=False)
+    for body, values in zip(violins["bodies"], draws):
+        body.set(facecolor="#cde2fb", edgecolor="#6da7ec", linewidth=0.6)
+        # the kernel runs past the data by its own bandwidth; clip it back to the draws
+        vertices = body.get_paths()[0].vertices
+        vertices[:, 0] = np.clip(vertices[:, 0], values.min(), values.max())
+
+    boxes = ax.boxplot(draws, vert=False, widths=0.16, showfliers=False,
+                       patch_artist=True, manage_ticks=False)
+    for box in boxes["boxes"]:
+        box.set(facecolor="white", edgecolor="#184f95", linewidth=0.8)
+    for part in ("whiskers", "caps"):
+        for line in boxes[part]:
+            line.set(color="#184f95", linewidth=0.8)
+    for median in boxes["medians"]:
+        median.set(color="#0b0b0b", linewidth=1.3)
+
+    ax.set_yticks(range(1, len(labels) + 1), labels)
+    ax.grid(axis="x", color="#e1e0d9", linewidth=0.5)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+
+    ax.figure.legend(frameon=False, fontsize=7, ncol=3, loc="lower center",
+                     handles=[Patch(facecolor="#cde2fb", edgecolor="#6da7ec",
+                                    label="posterior density"),
+                              Patch(facecolor="white", edgecolor="#184f95",
+                                    label="quartiles and 1.5 IQR"),
+                              Line2D([], [], color="#0b0b0b", linewidth=1.3,
+                                     label="median")])
+```
+
+## Panel 4A — export propensity by area
+
+`P = E / (E + W)` is the share of the branches leaving an area that crossed its boundary rather
+than stayed inside it. Where a point mass sits on `P = 0`, the kernel smooths across that
+boundary, so the left tail of those violins is an artefact of the density estimate.
+
+```{python}
+#| fig-cap: "Panel 4A — export propensity"
+areas_by_median = propensity[ORIENTATION].median().sort_values().index
+
+fig, ax = plt.subplots(figsize=(5.8, 4.0))
+violin_box(ax, [propensity[area].values for area in areas_by_median], list(areas_by_median))
+ax.set_xlabel("export propensity,  P = E / (E + W)")
+fig.subplots_adjust(left=0.18, bottom=0.30)
+plt.show()
+```
+
+## Panel 4B — pairwise odds ratios
+
+The odds ratio is defined only on the trees where all four counts exceed zero, so each row
+summarises fewer trees than the full posterior. That sub-sample conditions on the rarer area
+having exported at all, which is why an odds ratio and a ΔP for the same pair can disagree in sign.
+
+```{python}
+#| fig-cap: "Panel 4B — pairwise odds ratios"
+pairs = []
+for a, b in combinations(ORIENTATION, 2):
+    defined = (exported[a] > 0) & (within[a] > 0) & (exported[b] > 0) & (within[b] > 0)
+    odds = ((exported[a] / within[a]) / (exported[b] / within[b]))[defined].values
+    pairs.append({"label": f"{a} vs {b}", "odds": odds, "pr": (odds > 1).mean()})
+pairs.sort(key=lambda row: np.median(row["odds"]))
+
+draws = [np.log10(row["odds"]) for row in pairs]
+low = min(values.min() for values in draws)
+high = max(values.max() for values in draws)
+
+fig, ax = plt.subplots(figsize=(7.4, 0.46 * len(pairs) + 2.0))
+violin_box(ax, draws, [row["label"] for row in pairs])
+ax.axvline(0, color="#0b0b0b", linewidth=0.8, linestyle=(0, (4, 3)), zorder=1)
+
+ticks = [t for t in (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50) if low <= np.log10(t) <= high]
+ax.set_xticks(np.log10(ticks), [f"{t:g}" for t in ticks])
+ax.set_xbound(low - 0.06, high + 0.06)
+ax.set_xlabel("odds ratio   (E/W of area A) / (E/W of area B)")
+
+ax.text(1.02, 1.01, "Pr(OR > 1)", transform=ax.transAxes, fontsize=7, fontweight="bold",
+        color="#52514e")
+for row_position, row in enumerate(pairs, start=1):
+    ax.annotate(f"{row['pr']:.3f}", (1.02, row_position), fontsize=7, color="#52514e",
+                xycoords=("axes fraction", "data"), va="center", annotation_clip=False)
+
+fig.subplots_adjust(left=0.22, right=0.86, bottom=0.18)
+plt.show()
+```
+
+# Supplemental figures
+
+**Files needed**, from the Zenodo archive, placed in `data/`:
+
+- `Figure_2_BEAST_Transition_counts.txt` — posterior transition counts, read in Panel 2B and reused here (Figure S1)
+- `Supplemental_700-Random-Sampespooled_transition_means.csv` — pooled means across 200 subsampled permutation trees (Figure S2)
+
+## Figure S1 — empirical transition counts
+
+One bar per transition, spanning the 95% interval, with a line at the posterior mean. Transitions
+within an area are not drawn.
+
+```{python}
+def style_rows(ax, labels, xlabel):
+    """The shared look of the two supplemental figures: one labelled row per transition."""
+    ax.set_yticks(range(len(labels)), labels)
+    ax.set_ylim(-0.75, len(labels) - 0.25)
+    ax.set_xlabel(xlabel, labelpad=10)
+    ax.set_ylabel("Transition", labelpad=10)
+    ax.grid(axis="x", color="0.90", linewidth=0.7)
+    ax.grid(axis="y", color="0.90", linewidth=0.5)
+    ax.set_axisbelow(True)
+    ax.legend(handles=[Patch(facecolor=COLORS[a], edgecolor="black", linewidth=0.5, label=a)
+                       for a in sorted(DRAWN)],
+              title="Origin", loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
+```
+
+```{python}
+empirical = counts[counts["from"] != counts["to"]].sort_values("mean")   # largest at the top
+rows = range(len(empirical))
+
+fig, ax = plt.subplots(figsize=(12, 14))
+ax.barh(rows, empirical["high"] - empirical["low"], left=empirical["low"], height=0.62,
+        color=[COLORS[a] for a in empirical["from"]], edgecolor="black", linewidth=0.6, zorder=3)
+ax.vlines(empirical["mean"], np.array(rows) - 0.31, np.array(rows) + 0.31,
+          color="black", linewidth=1.4, zorder=4)
+
+style_rows(ax, [f"{origin} → {destination}"
+                for origin, destination in zip(empirical["from"], empirical["to"])],
+           "Posterior mean transition count (95% interval)")
+ax.set_title("Empirical mean transition counts with 95% intervals", fontweight="bold")
+plt.show()
+```
+
+## Figure S2 — subsampled transition counts
+
+The same quantity recomputed on 200 permutation trees, each built from 700 sequences drawn at
+random, as a check that the empirical counts are not an artefact of uneven sampling.
+
+```{python}
+subsampled = (pd.read_csv(DATA / "Supplemental_700-Random-Sampespooled_transition_means.csv")
+                .melt(id_vars="file", var_name="transition", value_name="count"))
+subsampled[["from", "to"]] = subsampled["transition"].str.split("=>", expand=True)
+subsampled = subsampled[subsampled["from"] != subsampled["to"]]
+subsampled["label"] = subsampled["from"] + " → " + subsampled["to"]
+
+print(f"{subsampled['file'].nunique()} permutation trees x "
+      f"{subsampled['transition'].nunique()} transitions")
+
+order = subsampled.groupby("label")["count"].median().sort_values().index
+
+fig, ax = plt.subplots(figsize=(12, 10))
+boxes = ax.boxplot([subsampled.loc[subsampled["label"] == row, "count"].values for row in order],
+                   positions=range(len(order)), vert=False, widths=0.62, patch_artist=True,
+                   medianprops=dict(color="black", linewidth=1.1),
+                   whiskerprops=dict(linewidth=0.6), capprops=dict(linewidth=0.6),
+                   flierprops=dict(marker="o", markersize=2, markerfacecolor="0.25",
+                                   markeredgecolor="none", alpha=0.55), zorder=3)
+
+for box, row in zip(boxes["boxes"], order):
+    box.set_facecolor(COLORS[row.split(" → ")[0]])
+    box.set_edgecolor("black")
+    box.set_linewidth(0.6)
+    box.set_alpha(0.85)
+
+style_rows(ax, list(order),
+           "Mean transition count per tree (700 sequences drawn at random per tree)")
+ax.set_title("Subsampled transition counts across 200 permutation trees", fontweight="bold")
+plt.show()
+```
