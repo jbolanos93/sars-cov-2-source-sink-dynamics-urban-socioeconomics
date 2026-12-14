@@ -3,3 +3,11 @@
 
 # Jupyter autosaves
 .ipynb_checkpoints/
+
+# Quarto render artifacts
+.quarto/
+figures_files/
+*_cache/
+
+# Data (archived on Zenodo: 10.5281/zenodo.23630793)
+data/
